@@ -7,7 +7,7 @@ import { parseBVH } from '../src/engine/bvh.js';
 import { bvhToSoma } from '../src/engine/retarget.js';
 import { TF } from '../src/engine/math.js';
 import { SomaEngine } from '../src/engine/soma.js';
-import { Inbetweener } from '../src/engine/inbetweener.js';
+import { Inbetweener, sampleCatmullRomPose, PoseInertializer } from '../src/engine/inbetweener.js';
 import { Constraints } from '../src/engine/constraints.js';
 import { audit } from '../src/engine/audit.js';
 import { learn } from '../src/dancer/repertoire.js';
@@ -180,4 +180,30 @@ test('copy my moves and improvise based on them alternates faithful copy and cho
   }
   assert.ok(log.some((e) => e.reasons.some((r) => /copied faithfully/.test(r))), 'copies leader movement');
   assert.ok(log.some((e) => e.reasons.some((r) => /improvised/.test(r))), 'improvises variations on leader movement');
+});
+
+test('PoseInertializer and sampleCatmullRomPose bridge handovers smoothly over 120 ms', () => {
+  const poses = new Float64Array(4 * J * TF);
+  for (let f = 0; f < 4; f++) {
+    poses.set(soma.reference, f * J * TF);
+    poses[f * J * TF + 0] = f * 0.1;
+  }
+  const mid = sampleCatmullRomPose(poses, 1.5, 3, J);
+  assert.ok(Math.abs(mid[0] - 0.15) < 1e-6, `Catmull-Rom midpoint is exact: ${mid[0]}`);
+
+  const prev = Float64Array.from(soma.reference);
+  prev[0] = 0.0;
+  const next = Float64Array.from(soma.reference);
+  next[0] = 0.2;
+  const init = new PoseInertializer(J);
+  init.captureTransition(prev, next, 0.12);
+  const p0 = Float64Array.from(next);
+  init.apply(p0, 0);
+  assert.ok(Math.abs(p0[0] - 0.0) < 1e-6, 'at t=0 reproduces previous pose (C0 continuous)');
+  const pMid = Float64Array.from(next);
+  init.apply(pMid, 0.06);
+  assert.ok(Math.abs(pMid[0] - 0.1) < 1e-3, 'at t=60ms decays halfway via Hermite curve');
+  const pEnd = Float64Array.from(next);
+  init.apply(pEnd, 0.07);
+  assert.ok(Math.abs(pEnd[0] - 0.2) < 1e-6, 'after 120ms residual decays cleanly to 0');
 });

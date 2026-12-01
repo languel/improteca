@@ -358,7 +358,8 @@ export function findStanding(sources, skeleton) {
     if (!run) continue;
     const length = (run[1] - run[0]) / SAMPLE_RATE;
     if (length < 1) continue;
-    const score = Math.min(length, 6) + ((source.tags || []).includes('everyday') ? 3 : 0);
+    const tags = source.tags || [];
+    const score = Math.min(length, 6) + (tags.includes('everyday') ? 3 : 0) + (tags.includes('soma') ? 10 : 0);
     if (!best || score > best.score) best = { source, start: run[0] / SAMPLE_RATE, end: run[1] / SAMPLE_RATE, score };
   }
   if (!best) return null;
@@ -426,8 +427,10 @@ export function findWalk(sources, skeleton) {
     const p = fr[Math.max(run[0], f0 - 7)].root;
     const q = fr[Math.min(run[1], f0 + 7)].root;
     const speed = v.slice(run[0], run[1] + 1).reduce((x, y) => x + y, 0) / (run[1] - run[0] + 1);
-    const cand = { source, time: f0 / SAMPLE_RATE, heading: Math.atan2(q[0] - p[0], q[2] - p[2]), speed, period, length: (run[1] - run[0]) / SAMPLE_RATE };
-    if (!best || cand.length > best.length) best = cand;
+    const tags = source.tags || [];
+    const score = ((run[1] - run[0]) / SAMPLE_RATE) + (tags.includes('soma') ? 10 : 0);
+    const cand = { source, time: f0 / SAMPLE_RATE, heading: Math.atan2(q[0] - p[0], q[2] - p[2]), speed, period, length: (run[1] - run[0]) / SAMPLE_RATE, score };
+    if (!best || cand.score > best.score) best = cand;
   }
   return best;
 }
@@ -930,9 +933,21 @@ export class Director {
   }
 
   /** Place a window so its hips' ground point lands at (x, z) and its heading becomes `heading`. */
-  place(poses, from, x, z, heading) {
+  place(poses, from, x, z, heading, { zeroSpeed = false } = {}) {
     const T = tmul(tf([x, 0, z], qFromAxisAngle([0, 1, 0], wrapAngle(heading - from.heading))), tf([-from.x, 0, -from.z]));
-    return placePoses(poses, this.J, T);
+    const out = placePoses(poses, this.J, T);
+    if (zeroSpeed) {
+      // Strip residual XZ root drift across the 4-pose window (like canonicalize_target_window(desired_speed=0)).
+      const stride = this.J * TF;
+      const frames = out.length / stride;
+      const x0 = out[0];
+      const z0 = out[2];
+      for (let f = 1; f < frames; f++) {
+        out[f * stride] = x0;
+        out[f * stride + 2] = z0;
+      }
+    }
+    return out;
   }
 
   /** A single calm local pose placed at `place`, using learned standing material or the current/reference pose. */
@@ -1052,7 +1067,7 @@ export class Director {
       windows = [];
       for (let i = 0; i < count; i++) {
         const t = Math.floor(this.holds++ / SHIFT_EVERY) % 2 ? standing.shift : standing.rest;
-        windows.push(this.place(this.window(source, t), from, place.x, place.z, place.heading));
+        windows.push(this.place(this.window(source, t), from, place.x, place.z, place.heading, { zeroSpeed: true }));
       }
     } else if (pose) {
       // Nothing learned to stand with: hold the current pose.
@@ -1061,7 +1076,9 @@ export class Director {
       windows = Array.from({ length: count }, () => one);
     } else return null;
     this.planned += count * HOLD;
-    const targets = windows.map((poses) => ({ poses, numPoses: POSES_PER_TOKEN, tokens: tokensFor(HOLD), early: 0, movement: 'stand' }));
+    // Static standing holds use numPoses=1 (pose goal without conflicting target velocity), shorter
+    // MotionBricks horizons (6..9 tokens), and early=2 to avoid rhythmic endpoint pumping.
+    const targets = windows.map((poses) => ({ poses, numPoses: 1, tokens: [6, 7, 8, 9], early: 2, movement: 'stand' }));
     let entry = null;
     if (!this.announced) {
       this.announced = true;
@@ -1542,9 +1559,15 @@ export class Director {
       const prev = i === 0 ? place : points[i - 1];
       const isPivot = Math.hypot(p.x - prev.x, p.z - prev.z) < 0.05;
       const poses = isPivot && standWin
-        ? this.place(standWin, standFrom, p.x, p.z, p.heading)
+        ? this.place(standWin, standFrom, p.x, p.z, p.heading, { zeroSpeed: true })
         : this.place(window, from, p.x, p.z, p.heading);
-      return { poses, numPoses: POSES_PER_TOKEN, tokens: tokensFor(p.seconds), early: 0, movement: kind };
+      return {
+        poses,
+        numPoses: isPivot ? 1 : POSES_PER_TOKEN,
+        tokens: tokensFor(p.seconds),
+        early: isPivot ? 2 : 4,
+        movement: kind,
+      };
     });
     step.done = true;
     this.planned += points.reduce((t, p) => t + p.seconds, 0);

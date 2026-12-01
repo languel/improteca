@@ -15,7 +15,7 @@ import { Skeleton } from '../src/engine/skeleton.js';
 import { parseBVH } from '../src/engine/bvh.js';
 import { bvhToSoma } from '../src/engine/retarget.js';
 import { SomaEngine, SAMPLE_RATE } from '../src/engine/soma.js';
-import { Inbetweener } from '../src/engine/inbetweener.js';
+import { Inbetweener, sampleCatmullRomPose, PoseInertializer } from '../src/engine/inbetweener.js';
 import { TF } from '../src/engine/math.js';
 import { learn } from '../src/dancer/repertoire.js';
 import { Improviser, rng } from '../src/dancer/improviser.js';
@@ -31,6 +31,12 @@ import { MovementCritic, VLM_PROVIDERS } from '../src/dancer/critic.js';
 const params = new URLSearchParams(location.search);
 const $ = (id) => document.getElementById(id);
 const MEDIATHEQUE = 'https://languel.github.io/mediatheque/';
+// Native NVIDIA SOMA BVH seeds (loaded first when present locally for exact MotionBricks prior parity).
+const NATIVE_SOMA_CLIPS = [
+  { id: 'soma-idle-loop', file: 'local/clips/idle_loop_001__A268.bvh', name: 'SOMA Neutral Idle', tags: ['soma', 'everyday'], credit: 'NVIDIA MotionBricks (SOMA)' },
+  { id: 'soma-neutral-walk', file: 'local/clips/Neutral_walk_forward_002__A057.bvh', name: 'SOMA Neutral Walk', tags: ['soma', 'everyday'], credit: 'NVIDIA MotionBricks (SOMA)' },
+  { id: 'soma-look-around', file: 'local/clips/neutral_looking_around_R_001__A542.bvh', name: 'SOMA Looking Around', tags: ['soma', 'everyday'], credit: 'NVIDIA MotionBricks (SOMA)' },
+];
 // Taught by default: dance and everyday movement (including table/chair/glass & athletic actions).
 const DEFAULT_CLIPS = [
   // Standing and walking first: the director borrows poses from them for directed steps.
@@ -231,13 +237,28 @@ function loadEverything() {
     let readyForStart;
     const enough = new Promise((r) => (readyForStart = r));
     (async () => {
-      for (const [n, item] of wanted.entries()) {
+      // Load native SOMA idle/walk seeds first so MotionBricks standing & walking stay 100% in-distribution.
+      let loadedCount = 0;
+      for (const seed of NATIVE_SOMA_CLIPS) {
+        try {
+          const res = await fetch(seed.file);
+          if (res.ok) {
+            teach({ id: seed.id, name: seed.name, text: await res.text(), credit: seed.credit, tags: seed.tags });
+            loadedCount++;
+          }
+        } catch {
+          // optional local native SOMA seed
+        }
+        await new Promise((r) => setTimeout(r, 0));
+      }
+      for (const item of wanted) {
         try {
           await teachFromMediatheque(item);
+          loadedCount++;
         } catch (err) {
           console.warn(err);
         }
-        if (n + 1 >= Math.min(START_AFTER, wanted.length)) readyForStart();
+        if (loadedCount >= Math.min(START_AFTER, wanted.length)) readyForStart();
         // Yield to the page between clips.
         await new Promise((r) => setTimeout(r, 0));
       }
@@ -352,6 +373,8 @@ function start() {
   state.constraints = new Constraints(state.skeleton, bodySettings());
   state.critic.constraints = state.constraints;
   state.player = new Inbetweener(state.engine, { constraints: state.constraints });
+  state.inertializer = new PoseInertializer(state.skeleton.numJoints);
+  state.lastRenderedPose = null;
   viz.clear();
   const { targets, entry } = state.director.next(null);
   state.player.reset(targets[0].poses);
@@ -446,15 +469,19 @@ function advance(dt) {
   state.time = Math.min(state.time + dt, end);
   const f = state.time * SAMPLE_RATE;
   const f0 = Math.floor(f);
-  const pose = blendFrames(seg.poses, f0, Math.min(f0 + 1, seg.endFrame), f - f0, J);
+  const pose = sampleCatmullRomPose(seg.poses, f, seg.endFrame, J);
+  if (state.inertializer) state.inertializer.apply(pose, dt);
+  state.lastRenderedPose = Float64Array.from(pose);
   // Sync 3D environment props (glass in hand, tilt, floor beacon) to the currently displayed frame.
   const pf = seg.propFrames?.[f0];
   if (pf) {
+    viz.figure?.setHandCurl?.(0.22, pf.holding === 'glass' ? 0.72 : 0.22);
     stage.updateEnvironment({
       glass: { x: pf.x, y: pf.y, z: pf.z, tilt: pf.tilt },
       beacon: state.director.env.beacon,
     });
   } else {
+    viz.figure?.setHandCurl?.(0.22, state.director.env.holding === 'glass' ? 0.72 : 0.22);
     state.director.env.updatePropsFromPose(state.skeleton, pose);
     stage.updateEnvironment(state.director.env);
   }
@@ -482,9 +509,15 @@ function advance(dt) {
 }
 
 function begin(seg, carry) {
+  const prevPose = state.lastRenderedPose;
   state.current = seg;
   // Frame 0 repeats the last played pose, except for the very first segment.
   state.time = (state.trail.length ? 1 / SAMPLE_RATE : 0) + carry;
+  if (prevPose && state.inertializer) {
+    const J = state.skeleton.numJoints;
+    const nextStart = sampleCatmullRomPose(seg.poses, state.time * SAMPLE_RATE, seg.endFrame, J);
+    state.inertializer.captureTransition(prevPose, nextStart, 0.12);
+  }
   if (seg.entry) {
     state.lastEntry = seg.entry;
     state.critic?.contactSheet.clear();

@@ -283,6 +283,26 @@ class Points extends Base {
   }
 }
 
+// Articulated SOMA finger curl specs (from rest open-palm to closed grasp).
+const FINGER_SPECS = [
+  { suffix: 'HandIndex2', rx: 0, ry: -88, rz: 3 },
+  { suffix: 'HandIndex3', rx: 0, ry: -96, rz: 0 },
+  { suffix: 'HandIndex4', rx: 0, ry: -62, rz: 0 },
+  { suffix: 'HandMiddle2', rx: 0, ry: -90, rz: 0 },
+  { suffix: 'HandMiddle3', rx: 0, ry: -100, rz: 0 },
+  { suffix: 'HandMiddle4', rx: 0, ry: -66, rz: 0 },
+  { suffix: 'HandRing2', rx: 0, ry: -92, rz: -3 },
+  { suffix: 'HandRing3', rx: 0, ry: -100, rz: 0 },
+  { suffix: 'HandRing4', rx: 0, ry: -66, rz: 0 },
+  { suffix: 'HandPinky2', rx: 0, ry: -94, rz: -6 },
+  { suffix: 'HandPinky3', rx: 0, ry: -98, rz: 0 },
+  { suffix: 'HandPinky4', rx: 0, ry: -64, rz: 0 },
+  { suffix: 'HandThumb1', rx: 24, ry: -46, rz: -26 },
+  { suffix: 'HandThumb2', rx: 0, ry: -52, rz: 0 },
+  { suffix: 'HandThumb3', rx: 0, ry: -60, rz: 0 },
+];
+const DEG = Math.PI / 180;
+
 /** NVIDIA's SOMA body, skinned. Load the data once with loadBody(). */
 class Body extends Base {
   constructor(stage, skeleton, { color = '#c9bfb2', opacity = 1, data }) {
@@ -294,6 +314,22 @@ class Body extends Base {
       bone.name = skeleton.names[j];
       this.bones.push(bone);
       if (j > 0) this.bones[skeleton.parents[j]].add(bone);
+    }
+    // Precompute relaxed & grasp quaternions for all 48 SOMA finger bones so hands don't stay stiff paddles.
+    this.fingerBones = [];
+    this.handCurl = { Left: 0.22, Right: 0.22 };
+    this._qRest = new THREE.Quaternion();
+    this._qCurl = new THREE.Quaternion();
+    const euler = new THREE.Euler();
+    const delta = new THREE.Quaternion();
+    for (const side of ['Left', 'Right']) {
+      for (const spec of FINGER_SPECS) {
+        const j = skeleton.jointIndex(`${side}${spec.suffix}`);
+        if (j < 0) continue;
+        euler.set(spec.rx * DEG, spec.ry * DEG, spec.rz * DEG, 'XYZ');
+        delta.setFromEuler(euler);
+        this.fingerBones.push({ j, side, delta: delta.clone() });
+      }
     }
     // Bone inverses: the USD bind pose where given, else the rest pose.
     const rest = skeleton.world(skeleton.reference);
@@ -312,6 +348,10 @@ class Body extends Base {
     this.mesh.bind(new THREE.Skeleton(this.bones, inverses), new THREE.Matrix4());
     this.group.add(this.mesh);
   }
+  setHandCurl(left = 0.22, right = 0.22) {
+    this.handCurl.Left = left;
+    this.handCurl.Right = right;
+  }
   setColor(c) {
     this.material.color.set(c);
   }
@@ -326,6 +366,14 @@ class Body extends Base {
       const o = j * TF;
       this.bones[j].position.set(local[o], local[o + 1], local[o + 2]);
       this.bones[j].quaternion.set(local[o + 3], local[o + 4], local[o + 5], local[o + 6]);
+    }
+    for (const f of this.fingerBones) {
+      const mix = this.handCurl[f.side];
+      if (mix <= 1e-3) continue;
+      const b = this.bones[f.j];
+      this._qRest.copy(b.quaternion);
+      this._qCurl.copy(this._qRest).multiply(f.delta).normalize();
+      b.quaternion.copy(this._qRest).slerp(this._qCurl, mix);
     }
   }
   dispose() {
